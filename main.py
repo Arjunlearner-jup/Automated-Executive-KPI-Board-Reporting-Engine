@@ -1,269 +1,465 @@
-"""Orchestrate the retail KPI reporting pipeline.
-
-Upstream ingestion, validation and database modules were not present when this
-file was authored. Their actual callable names and data formats must therefore
-be supplied as explicit adapters in ``config.PIPELINE_ADAPTERS``. The verified
-analytics, commentary and report interfaces are called directly below.
 """
+main.py
+
+Automated Executive KPI & Board Reporting Engine
+
+Pipeline:
+1. Check source files.
+2. Ingest, clean, validate and quarantine transactions.
+3. Load cleaned transactions into MySQL.
+4. Populate dimensional reporting tables from fact_transactions (inside main.py).
+5. Calculate KPIs.
+6. Save KPI results.
+7. Generate executive commentary.
+"""
+
 from __future__ import annotations
 
-from collections.abc import Mapping, Callable
-from dataclasses import dataclass, field
-from datetime import datetime
-from pathlib import Path
-from time import perf_counter
-from typing import Any
-import importlib
 import logging
-import logging.config
 import sys
+from pathlib import Path
+from collections.abc import Mapping
+
+import config
+
+from src.ingest import run_ingestion
+from src.database_loader import (
+    find_project_root,
+    get_database_connection,
+    load_database_settings,
+    load_transactions_to_database,
+    synchronize_transaction_classifications,
+)
+from src.kpi_analytics import calculate_all_kpis, save_kpi_results
+from src.kpi_commentary import generate_executive_commentary
+
+logger = logging.getLogger("executive_kpi_pipeline")
 
 
-logger = logging.getLogger(__name__)
+class ReportingLoadError(RuntimeError):
+    """Raised when reporting tables cannot be populated safely."""
 
 
-class PipelineConfigurationError(RuntimeError):
-    """Raised when required project configuration or stage adapters are absent."""
+# Keep this expression aligned with kpi_analytics.OPERATIONAL_ADJUSTMENT_PATTERN.
+# Verify it against the complete KPI module before treating return classification
+# as an exact match to the standalone KPI calculation.
+OPERATIONAL_ADJUSTMENT_SQL = (
+    r"incorrectly put back into stock|damages?|samples?|unsaleable|destroyed|"
+    r"stock check|oopsy?|adjustment|wet pallet|wrongly coded|missing|lost|"
+    r"crushed|smashed|damaged"
+)
 
 
-class PipelineExecutionError(RuntimeError):
-    """Raised when a critical pipeline stage fails; summary remains available."""
-
-    def __init__(self, message: str, summary: Mapping[str, Any]):
-        super().__init__(message)
-        self.summary = dict(summary)
+def _reporting_scalar(cursor, sql: str) -> int:
+    cursor.execute(sql)
+    row = cursor.fetchone()
+    return int(row[0] or 0)
 
 
-@dataclass
-class StageResult:
-    """Standard envelope returned by project adapters.
+def populate_reporting_tables(project_root=None) -> dict[str, int]:
+    """Populate reporting dimensions and fact_actuals from existing transactions.
 
-    ``data`` carries the cleaned/validated dataset between stage wrappers.
-    ``details`` can contain module-specific status information without forcing
-    ``main.py`` to interpret business or validation rules.
+    This is idempotent and never deletes or reloads fact_transactions. Reporting
+    changes are committed together after row-count and relationship checks pass.
     """
-    data: Any = None
-    success: bool = True
-    record_count: int | None = None
-    quarantined_record_count: int | None = None
-    output_paths: list[str | Path] = field(default_factory=list)
-    details: Mapping[str, Any] = field(default_factory=dict)
+    root = find_project_root(project_root)
+    settings, _ = load_database_settings(root)
+    connection = None
+    cursor = None
+    lock_name = f"{settings.database}.reporting.populate"
+    lock_acquired = False
+    transaction_started = False
 
+    try:
+        connection = get_database_connection(settings)
+        cursor = connection.cursor()
 
-@dataclass(frozen=True)
-class PipelineAdapters:
-    """Stage callables composed from the project's actual module functions.
+        cursor.execute("SELECT GET_LOCK(%s, 0)", (lock_name,))
+        lock_result = cursor.fetchone()
+        if not lock_result or lock_result[0] != 1:
+            raise ReportingLoadError(
+                "Another reporting-table population process is already running."
+            )
+        lock_acquired = True
 
-    Adapter signatures:
-    - ``ingest() -> StageResult``
-    - ``validate(ingestion: StageResult) -> StageResult``
-    - ``load_database(validation: StageResult) -> StageResult``
-
-    The three KPI/report callables default to the implementations verified in
-    this workspace. They can be overridden for project package layouts.
-    """
-    ingest: Callable[[], StageResult]
-    validate: Callable[[StageResult], StageResult]
-    load_database: Callable[[StageResult], StageResult]
-    calculate_kpis: Callable[..., Mapping[str, Any]] | None = None
-    generate_commentary: Callable[[Mapping[str, Any]], Mapping[str, Any]] | None = None
-    generate_report: Callable[..., str | Path] | None = None
-
-
-def _configure_logging(config: Any) -> None:
-    """Apply project logging configuration, or configure a concise default."""
-    existing = getattr(config, "LOGGING_CONFIG", None)
-    root = logging.getLogger()
-    if isinstance(existing, Mapping):
-        logging.config.dictConfig(existing)
-    elif not root.handlers:
-        logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
-
-
-def _create_configured_directories(config: Any) -> list[Path]:
-    """Create configured project directories, with no hard-coded absolute paths."""
-    names = ("DATA_DIR", "PROCESSED_DATA_DIR", "QUARANTINE_DIR", "REPORTS_DIR", "LOGS_DIR")
-    created = []
-    for name in names:
-        value = getattr(config, name, None)
-        if value:
-            path = Path(value)
-            path.mkdir(parents=True, exist_ok=True)
-            created.append(path)
-    return created
-
-
-def _resolve_callable(dotted_path: str, stage: str) -> Callable[..., Any]:
-    """Import a callable by explicit dotted path from project configuration."""
-    if not isinstance(dotted_path, str) or "." not in dotted_path:
-        raise PipelineConfigurationError(f"Adapter for {stage!r} must be a dotted callable path, for example 'src.ingest.<actual_function>'.")
-    module_name, attribute = dotted_path.rsplit(".", 1)
-    try: module = importlib.import_module(module_name)
-    except ImportError as exc:
-        raise PipelineConfigurationError(f"Cannot import configured {stage} adapter module {module_name!r}: {exc}") from exc
-    function = getattr(module, attribute, None)
-    if not callable(function):
-        raise PipelineConfigurationError(f"Configured {stage} adapter {dotted_path!r} does not resolve to a callable.")
-    return function
-
-
-def _load_configured_adapters(config: Any) -> PipelineAdapters:
-    """Build adapters from explicit config paths without guessing function names."""
-    configured = getattr(config, "PIPELINE_ADAPTERS", None)
-    required = ("ingest", "validate", "load_database")
-    if not isinstance(configured, Mapping):
-        raise PipelineConfigurationError(
-            "config.py must define PIPELINE_ADAPTERS with dotted callable paths for "
-            "ingest, validate, and load_database. The upstream module interfaces "
-            "were not available to inspect, so their function names cannot be inferred."
+        source_count = _reporting_scalar(
+            cursor, "SELECT COUNT(*) FROM fact_transactions"
         )
-    missing = [key for key in required if key not in configured]
-    if missing:
-        raise PipelineConfigurationError(f"config.PIPELINE_ADAPTERS is missing entries: {', '.join(missing)}")
-    return PipelineAdapters(
-        ingest=_resolve_callable(configured["ingest"], "ingest"),
-        validate=_resolve_callable(configured["validate"], "validate"),
-        load_database=_resolve_callable(configured["load_database"], "load_database"),
+        if source_count == 0:
+            raise ReportingLoadError(
+                "fact_transactions is empty; load source transactions first."
+            )
+
+        # mysql.connector uses autocommit=False here. The preceding SELECT
+        # statements (including GET_LOCK and COUNT) may already have opened
+        # an implicit transaction. Close that read transaction before starting
+        # the explicit reporting transaction. GET_LOCK is session-scoped and
+        # remains held across COMMIT.
+        connection.commit()
+        connection.start_transaction()
+        transaction_started = True
+
+        # 1. One date-dimension row per distinct transaction date.
+        cursor.execute(
+            """
+            INSERT INTO dim_date (
+                date_key, full_date, calendar_year, calendar_quarter,
+                calendar_month, month_name, day_of_month, day_name,
+                day_of_week, is_weekend
+            )
+            SELECT DISTINCT
+                CAST(DATE_FORMAT(DATE(invoice_date), '%Y%m%d') AS UNSIGNED),
+                DATE(invoice_date), YEAR(invoice_date), QUARTER(invoice_date),
+                MONTH(invoice_date), MONTHNAME(invoice_date),
+                DAYOFMONTH(invoice_date), DAYNAME(invoice_date),
+                DAYOFWEEK(invoice_date),
+                CASE WHEN DAYOFWEEK(invoice_date) IN (1, 7) THEN 1 ELSE 0 END
+            FROM fact_transactions
+            WHERE TRUE
+            ON DUPLICATE KEY UPDATE
+                full_date = VALUES(full_date),
+                calendar_year = VALUES(calendar_year),
+                calendar_quarter = VALUES(calendar_quarter),
+                calendar_month = VALUES(calendar_month),
+                month_name = VALUES(month_name),
+                day_of_month = VALUES(day_of_month),
+                day_name = VALUES(day_name),
+                day_of_week = VALUES(day_of_week),
+                is_weekend = VALUES(is_weekend)
+            """
+        )
+
+        # 2. Geography dimension.
+        cursor.execute(
+            """
+            INSERT INTO dim_geography (country)
+            SELECT DISTINCT TRIM(country)
+            FROM fact_transactions
+            WHERE country IS NOT NULL AND TRIM(country) <> ''
+            ON DUPLICATE KEY UPDATE country = VALUES(country)
+            """
+        )
+
+        # 3. Customer cohort: first positive, non-cancelled transaction date.
+        cursor.execute(
+            """
+            INSERT INTO dim_customer_cohort (
+                customer_id, cohort_date_key, cohort_year, cohort_month
+            )
+            SELECT
+                t.customer_id,
+                CAST(DATE_FORMAT(MIN(DATE(t.invoice_date)), '%Y%m%d') AS UNSIGNED),
+                YEAR(MIN(DATE(t.invoice_date))),
+                MONTH(MIN(DATE(t.invoice_date)))
+            FROM fact_transactions AS t
+            WHERE t.customer_id IS NOT NULL
+              AND TRIM(t.customer_id) <> ''
+              AND t.quantity > 0
+              AND t.is_cancelled = 0
+            GROUP BY t.customer_id
+            ON DUPLICATE KEY UPDATE
+                cohort_date_key = IF(
+                    dim_customer_cohort.cohort_date_key IS NULL,
+                    VALUES(cohort_date_key),
+                    LEAST(dim_customer_cohort.cohort_date_key,
+                          VALUES(cohort_date_key))
+                ),
+                cohort_year = YEAR(STR_TO_DATE(CAST(
+                    IF(dim_customer_cohort.cohort_date_key IS NULL,
+                       VALUES(cohort_date_key),
+                       LEAST(dim_customer_cohort.cohort_date_key,
+                             VALUES(cohort_date_key))) AS CHAR), '%Y%m%d')),
+                cohort_month = MONTH(STR_TO_DATE(CAST(
+                    IF(dim_customer_cohort.cohort_date_key IS NULL,
+                       VALUES(cohort_date_key),
+                       LEAST(dim_customer_cohort.cohort_date_key,
+                             VALUES(cohort_date_key))) AS CHAR), '%Y%m%d'))
+            """
+        )
+
+        # 4. One reporting fact row per source transaction.
+        cursor.execute(
+            """
+            INSERT INTO fact_actuals (
+                transaction_id, date_key, geography_key, customer_key,
+                invoice_no, stock_code, quantity, gross_sales_value,
+                return_value, net_revenue, transaction_type,
+                is_cancelled, is_return
+            )
+            SELECT
+                t.transaction_id,
+                CAST(DATE_FORMAT(DATE(t.invoice_date), '%Y%m%d') AS UNSIGNED),
+                g.geography_key,
+                c.customer_key,
+                t.invoice_no,
+                t.stock_code,
+                t.quantity,
+                CASE WHEN t.quantity > 0 AND t.is_cancelled = 0
+                     THEN t.transaction_value ELSE 0 END,
+                CASE
+                    WHEN t.is_cancelled = 0
+                     AND (t.is_return = 1 OR LOWER(t.transaction_type) IN
+                          ('return', 'returned', 'refund', 'refunded', 'credit'))
+                     AND t.transaction_value <> 0
+                     AND t.customer_id IS NOT NULL
+                     AND TRIM(t.customer_id) <> ''
+                     AND COALESCE(t.description, '') NOT REGEXP %s
+                    THEN ABS(t.transaction_value) ELSE 0
+                END,
+                CASE
+                    WHEN t.is_cancelled = 0 AND t.quantity > 0
+                    THEN t.transaction_value
+                    WHEN t.is_cancelled = 0
+                     AND (t.is_return = 1 OR LOWER(t.transaction_type) IN
+                          ('return', 'returned', 'refund', 'refunded', 'credit'))
+                     AND t.transaction_value <> 0
+                     AND t.customer_id IS NOT NULL
+                     AND TRIM(t.customer_id) <> ''
+                     AND COALESCE(t.description, '') NOT REGEXP %s
+                    THEN -ABS(t.transaction_value)
+                    WHEN t.is_cancelled = 1 AND t.quantity < 0
+                    THEN -ABS(t.transaction_value)
+                    ELSE 0
+                END,
+                t.transaction_type,
+                t.is_cancelled,
+                CASE
+                    WHEN t.is_cancelled = 0
+                     AND (t.is_return = 1 OR LOWER(t.transaction_type) IN
+                          ('return', 'returned', 'refund', 'refunded', 'credit'))
+                     AND t.transaction_value <> 0
+                     AND t.customer_id IS NOT NULL
+                     AND TRIM(t.customer_id) <> ''
+                     AND COALESCE(t.description, '') NOT REGEXP %s
+                    THEN 1 ELSE 0
+                END
+            FROM fact_transactions AS t
+            LEFT JOIN dim_geography AS g ON g.country = TRIM(t.country)
+            LEFT JOIN dim_customer_cohort AS c ON c.customer_id = t.customer_id
+            ON DUPLICATE KEY UPDATE
+                date_key = VALUES(date_key),
+                geography_key = VALUES(geography_key),
+                customer_key = VALUES(customer_key),
+                invoice_no = VALUES(invoice_no),
+                stock_code = VALUES(stock_code),
+                quantity = VALUES(quantity),
+                gross_sales_value = VALUES(gross_sales_value),
+                return_value = VALUES(return_value),
+                net_revenue = VALUES(net_revenue),
+                transaction_type = VALUES(transaction_type),
+                is_cancelled = VALUES(is_cancelled),
+                is_return = VALUES(is_return)
+            """,
+            (OPERATIONAL_ADJUSTMENT_SQL,) * 3,
+        )
+
+        # 5. Reconcile before commit; roll back reporting changes on mismatch.
+        actuals_count = _reporting_scalar(
+            cursor, "SELECT COUNT(*) FROM fact_actuals"
+        )
+        missing_actuals = _reporting_scalar(
+            cursor,
+            """
+            SELECT COUNT(*) FROM fact_transactions AS t
+            LEFT JOIN fact_actuals AS a ON a.transaction_id = t.transaction_id
+            WHERE a.transaction_id IS NULL
+            """,
+        )
+        orphan_dates = _reporting_scalar(
+            cursor,
+            """
+            SELECT COUNT(*) FROM fact_actuals AS a
+            LEFT JOIN dim_date AS d ON d.date_key = a.date_key
+            WHERE d.date_key IS NULL
+            """,
+        )
+        if (actuals_count != source_count or missing_actuals != 0
+                or orphan_dates != 0):
+            raise ReportingLoadError(
+                "Reporting reconciliation failed: "
+                f"source_transactions={source_count:,}, "
+                f"fact_actuals={actuals_count:,}, "
+                f"missing_actuals={missing_actuals:,}, "
+                f"orphan_dates={orphan_dates:,}."
+            )
+
+        connection.commit()
+        transaction_started = False
+        result = {
+            "source_transactions": source_count,
+            "dim_date": _reporting_scalar(cursor, "SELECT COUNT(*) FROM dim_date"),
+            "dim_geography": _reporting_scalar(
+                cursor, "SELECT COUNT(*) FROM dim_geography"
+            ),
+            "dim_customer_cohort": _reporting_scalar(
+                cursor, "SELECT COUNT(*) FROM dim_customer_cohort"
+            ),
+            "fact_actuals": actuals_count,
+            "missing_actuals": missing_actuals,
+            "orphan_dates": orphan_dates,
+        }
+        logger.info("Reporting tables populated and reconciled: %s", result)
+        return result
+
+    except Exception:
+        if connection is not None and transaction_started:
+            connection.rollback()
+        logger.exception("Reporting-table population failed")
+        raise
+
+    finally:
+        if cursor is not None and lock_acquired:
+            try:
+                cursor.execute("SELECT RELEASE_LOCK(%s)", (lock_name,))
+                cursor.fetchone()
+            except Exception:
+                logger.warning("Could not release reporting loader lock", exc_info=True)
+        if cursor is not None:
+            cursor.close()
+        if connection is not None:
+            connection.close()
+
+
+def configure_logging() -> None:
+    log_dir = Path(getattr(config, "LOG_DIR", config.BASE_DIR / "logs"))
+    log_dir.mkdir(parents=True, exist_ok=True)
+
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s | %(levelname)s | %(message)s",
+        handlers=[
+            logging.StreamHandler(sys.stdout),
+            logging.FileHandler(log_dir / "pipeline.log", encoding="utf-8"),
+        ],
+        force=True,
     )
 
 
-def _format_path_list(values: list[str | Path]) -> list[str]:
-    """Render output locations for summary logs."""
-    return [str(Path(value)) for value in values]
+def create_output_directories() -> None:
+    for directory in (
+        config.PROCESSED_DATA_DIR,
+        config.QUARANTINE_DIR,
+        config.REPORT_DIR,
+    ):
+        Path(directory).mkdir(parents=True, exist_ok=True)
 
 
-def _require_stage_result(value: Any, stage: str) -> StageResult:
-    """Enforce adapter return contract and reject false-success results."""
-    if not isinstance(value, StageResult):
-        raise TypeError(f"{stage} adapter must return main.StageResult; received {type(value).__name__}.")
-    if not value.success:
-        raise RuntimeError(f"{stage} adapter reported failure: {dict(value.details)}")
-    return value
+def check_source_files() -> None:
+    """Check source CSV files in data/raw, with data/ as fallback."""
+    search_dirs = (Path(config.RAW_DATA_DIR), Path(config.DATA_DIR))
+    required_filenames = (
+        "online_retail_II_2009_2010.csv",
+        "online_retail_II_2010_2011.csv",
+    )
+
+    missing = []
+    for filename in required_filenames:
+        found = next((folder / filename for folder in search_dirs
+                      if (folder / filename).is_file()), None)
+        if found is None:
+            missing.append(filename)
+        else:
+            logger.info("Source file found: %s", found)
+
+    if missing:
+        raise FileNotFoundError(
+            "Required source CSV files were not found in data/raw or data/: "
+            + ", ".join(missing)
+        )
 
 
-def _require_mapping(value: Any, stage: str) -> Mapping[str, Any]:
-    """Validate module output while the corresponding stage is still active."""
-    if not isinstance(value, Mapping): raise TypeError(f"{stage} must return a mapping; received {type(value).__name__}.")
-    return value
+def run_pipeline() -> int:
+    configure_logging()
+    create_output_directories()
 
+    logger.info("=" * 65)
+    logger.info("EXECUTIVE KPI PIPELINE STARTED")
+    logger.info("=" * 65)
 
-def _run_stage(name: str, function: Callable[[], Any], summary: dict[str, Any]) -> Any:
-    """Run and time one stage, recording success or the originating exception."""
-    logger.info("Starting stage: %s", name)
-    started = perf_counter()
-    try:
-        result = function()
-    except Exception as exc:
-        elapsed = perf_counter() - started
-        summary["stages"][name] = {"status": "failed", "duration_seconds": round(elapsed, 3), "error": str(exc)}
-        logger.exception("Stage %s failed after %.3f seconds", name, elapsed)
-        raise
-    elapsed = perf_counter() - started
-    summary["stages"][name] = {"status": "succeeded", "duration_seconds": round(elapsed, 3)}
-    logger.info("Completed stage: %s (%.3f seconds)", name, elapsed)
-    return result
+    logger.info("STEP 1: Checking source data.")
+    check_source_files()
 
+    logger.info("STEP 2: Running transaction ingestion.")
+    ingestion_result = run_ingestion(project_root=config.BASE_DIR)
 
-def _make_summary(started_at: datetime, started_clock: float) -> dict[str, Any]:
-    """Create a fresh run summary."""
-    return {"pipeline_start_time": started_at.isoformat(timespec="seconds"),
-            "pipeline_end_time": None, "total_duration_seconds": None,
-            "stages": {}, "ingestion_record_count": None,
-            "quarantined_record_count": None, "loaded_record_count": None,
-            "output_locations": [], "status": "running",
-            "_started_clock": started_clock}
+    cleaned_file = Path(config.CLEANED_DATA_FILE)
+    quarantine_file = Path(config.QUARANTINE_FILE)
 
+    if not cleaned_file.is_file():
+        raise FileNotFoundError(f"Cleaned transaction file not created: {cleaned_file}")
+    if not quarantine_file.is_file():
+        raise FileNotFoundError(f"Quarantine file not created: {quarantine_file}")
 
-def _finish_summary(summary: dict[str, Any], status: str) -> dict[str, Any]:
-    """Finalize timing and status fields, removing private timing state."""
-    summary["pipeline_end_time"] = datetime.now().astimezone().isoformat(timespec="seconds")
-    summary["total_duration_seconds"] = round(perf_counter() - summary.pop("_started_clock"), 3)
-    summary["status"] = status
-    return summary
+    logger.info("Cleaned data: %s", cleaned_file)
+    logger.info("Quarantine data: %s", quarantine_file)
+    if hasattr(ingestion_result, "summary"):
+        logger.info("Ingestion summary: %s", ingestion_result.summary)
 
+    logger.info("STEP 3: Loading transactions into MySQL.")
+    load_result = load_transactions_to_database(
+        csv_path=cleaned_file,
+        project_root=config.BASE_DIR,
+    )
 
-def _log_summary(summary: Mapping[str, Any]) -> None:
-    """Log the complete execution summary once, regardless of final outcome."""
-    logger.info("Pipeline execution summary:")
-    for key, value in summary.items():
-        if key == "stages":
-            for name, result in value.items(): logger.info("  %s: %s", name, result)
-        else: logger.info("  %s: %s", key, value)
+    load_status = str(load_result.status).lower()
+    logger.info("Database status: %s", load_status)
 
+    if load_status == "failed":
+        raise RuntimeError(f"Database loading failed: {load_result.error}")
+    if load_status not in {"success", "skipped"}:
+        raise RuntimeError(f"Unexpected database status: {load_result.status}")
 
-def run_pipeline(adapters: PipelineAdapters, *, config: Any | None = None) -> dict[str, Any]:
-    """Run ingestion, validation, loading, KPI, commentary, and report stages.
+    logger.info("Records inserted in this run: %s", load_result.records_inserted)
 
-    The first three adapters must wrap the actual upstream functions and return
-    ``StageResult`` objects. The validated ``StageResult.data`` is passed to the
-    verified ``calculate_all_kpis(df=...)`` interface.
-    """
-    if not isinstance(adapters, PipelineAdapters): raise TypeError("adapters must be a PipelineAdapters instance")
-    if config is None:
-        try: config = importlib.import_module("config")
-        except ImportError as exc: raise PipelineConfigurationError("Could not import project config.py.") from exc
-    _configure_logging(config)
-    directories = _create_configured_directories(config)
-    started_at = datetime.now().astimezone()
-    summary = _make_summary(started_at, perf_counter())
-    logger.info("Starting Automated Executive KPI & Board Reporting Engine pipeline")
-    logger.info("Created/confirmed directories: %s", directories)
-    try:
-        ingestion = _run_stage("ingestion", lambda: _require_stage_result(adapters.ingest(), "ingestion"), summary)
-        summary["ingestion_record_count"] = ingestion.record_count
-        summary["quarantined_record_count"] = ingestion.quarantined_record_count
-        summary["output_locations"].extend(_format_path_list(ingestion.output_paths))
+    # The source CSV is authoritative for classification fields. Synchronise
+    # existing rows by source lineage before rebuilding/upserting fact_actuals.
+    # This is UPDATE-only: transaction IDs and all other source/financial fields
+    # in fact_transactions are preserved.
+    logger.info("STEP 3B: Synchronising existing transaction classifications.")
+    classification_result = synchronize_transaction_classifications(
+        csv_path=cleaned_file,
+        project_root=config.BASE_DIR,
+    )
+    logger.info("Classification synchronisation: %s", classification_result)
 
-        validation = _run_stage("validation", lambda: _require_stage_result(adapters.validate(ingestion), "validation"), summary)
-        summary["output_locations"].extend(_format_path_list(validation.output_paths))
+    # Run even when the transaction loader reports "skipped": reporting
+    # tables may be empty or incomplete from an earlier pipeline execution.
+    logger.info("STEP 4: Populating reporting dimensions and fact_actuals.")
+    reporting_result = populate_reporting_tables(project_root=config.BASE_DIR)
+    logger.info("Reporting-table reconciliation: %s", reporting_result)
 
-        loading = _run_stage("database_loading", lambda: _require_stage_result(adapters.load_database(validation), "database_loading"), summary)
-        summary["loaded_record_count"] = loading.record_count
-        summary["output_locations"].extend(_format_path_list(loading.output_paths))
+    logger.info("STEP 5: Calculating KPIs.")
+    kpi_results = calculate_all_kpis(processed_data_path=cleaned_file)
+    if not isinstance(kpi_results, Mapping):
+        raise TypeError("KPI calculation did not return a mapping.")
 
-        from kpi_analytics import calculate_all_kpis
-        from kpi_commentary import generate_executive_commentary
-        from report import generate_report
-        calculate = adapters.calculate_kpis or calculate_all_kpis
-        comment = adapters.generate_commentary or generate_executive_commentary
-        report = adapters.generate_report or generate_report
+    logger.info("STEP 6: Saving KPI results.")
+    kpi_output = save_kpi_results(kpi_results, config.KPI_OUTPUT_FILE)
+    logger.info("KPI results saved: %s", kpi_output)
 
-        kpi_results = _run_stage("kpi_analytics", lambda: _require_mapping(calculate(df=validation.data), "KPI analytics"), summary)
-        commentary = _run_stage("executive_commentary", lambda: _require_mapping(comment(kpi_results), "Commentary generator"), summary)
+    logger.info("STEP 7: Generating executive commentary.")
+    commentary = generate_executive_commentary(kpi_results)
+    if not isinstance(commentary, Mapping):
+        raise TypeError("Executive commentary did not return a mapping.")
 
-        configured_report_path = getattr(config, "REPORT_OUTPUT_PATH", None)
-        report_path = _run_stage("report_generation", lambda: report(kpi_results, commentary, output_path=configured_report_path, config=config), summary)
-        summary["output_locations"].append(str(report_path))
-        _finish_summary(summary, "succeeded")
-        return summary
-    except Exception as exc:
-        failed_name = next((name for name, state in summary["stages"].items() if state["status"] == "failed"), "pipeline")
-        summary["failure_stage"] = failed_name
-        _finish_summary(summary, "failed")
-        raise PipelineExecutionError(f"Pipeline stopped during {failed_name}: {exc}", summary) from exc
-    finally:
-        # If an unexpected exception occurred outside _run_stage, record it as
-        # a pipeline failure and still emit a complete summary.
-        if summary.get("_started_clock") is not None:
-            _finish_summary(summary, "failed")
-        _log_summary(summary)
-
-
-def main() -> int:
-    """Load project config/adapters and run the complete pipeline."""
-    try:
-        config = importlib.import_module("config")
-        adapters = _load_configured_adapters(config)
-        summary = run_pipeline(adapters, config=config)
-    except PipelineExecutionError as exc:
-        logger.error("Pipeline failed: %s", exc)
-        return 1
-    except (PipelineConfigurationError, ImportError) as exc:
-        print(f"Pipeline cannot start: {exc}", file=sys.stderr)
-        return 2
-    logger.info("Pipeline completed successfully in %.3f seconds", summary["total_duration_seconds"])
+    logger.info("=" * 65)
+    logger.info("PIPELINE COMPLETED SUCCESSFULLY")
+    logger.info("=" * 65)
+    logger.info("OUTPUT FILES:")
+    logger.info("1. %s", cleaned_file)
+    logger.info("2. %s", kpi_output)
+    logger.info("3. %s", quarantine_file)
     return 0
 
 
+def main() -> None:
+    try:
+        exit_code = run_pipeline()
+    except Exception:
+        logger.exception("EXECUTIVE KPI PIPELINE FAILED")
+        raise SystemExit(1)
+    raise SystemExit(exit_code)
+
+
 if __name__ == "__main__":
-    raise SystemExit(main())
+    main()
