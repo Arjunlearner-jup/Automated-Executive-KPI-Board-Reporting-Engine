@@ -1,0 +1,7 @@
+pandas
+numpy
+SQLAlchemy
+PyMySQL
+fpdf2
+dotenv
+mysql-connector-python
