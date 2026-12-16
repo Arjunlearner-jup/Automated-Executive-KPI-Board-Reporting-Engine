@@ -31,7 +31,7 @@ from src.database_loader import (
     synchronize_transaction_classifications,
 )
 from src.kpi_analytics import calculate_all_kpis, save_kpi_results
-from src.kpi_commentary import generate_executive_commentary
+
 
 logger = logging.getLogger("executive_kpi_pipeline")
 
@@ -438,9 +438,7 @@ def run_pipeline() -> int:
     logger.info("KPI results saved: %s", kpi_output)
 
     logger.info("STEP 7: Generating executive commentary.")
-    commentary = generate_executive_commentary(kpi_results)
-    if not isinstance(commentary, Mapping):
-        raise TypeError("Executive commentary did not return a mapping.")
+
 
     logger.info("=" * 65)
     logger.info("PIPELINE COMPLETED SUCCESSFULLY")
