@@ -11,6 +11,7 @@ Pipeline:
 5. Calculate KPIs.
 6. Save KPI results.
 7. Generate executive commentary.
+8. Generate the Power BI Project (PBIP) from the populated MySQL reporting schema.
 """
 
 from __future__ import annotations
@@ -31,6 +32,7 @@ from src.database_loader import (
     synchronize_transaction_classifications,
 )
 from src.kpi_analytics import calculate_all_kpis, save_kpi_results
+from src.scaffold_pbip import run_scaffold_pbip
 
 
 logger = logging.getLogger("executive_kpi_pipeline")
@@ -439,6 +441,18 @@ def run_pipeline() -> int:
 
     logger.info("STEP 7: Generating executive commentary.")
 
+    # Generate Power BI only after MySQL reporting tables have been populated
+    # and reconciled. The scaffold writes the PBIP semantic model and report
+    # files; it does not execute a separate ETL or reload the database.
+    logger.info("STEP 8: Generating the Power BI Project (PBIP).")
+    pbip_result = run_scaffold_pbip()
+    logger.info("PBIP generation completed: %s", pbip_result.get("pbip_file"))
+    logger.info(
+        "Power BI assets: pages=%s, visuals=%s, model_tables=%s",
+        len(pbip_result.get("pages_created", [])),
+        pbip_result.get("visual_count"),
+        pbip_result.get("table_count"),
+    )
 
     logger.info("=" * 65)
     logger.info("PIPELINE COMPLETED SUCCESSFULLY")
@@ -447,6 +461,7 @@ def run_pipeline() -> int:
     logger.info("1. %s", cleaned_file)
     logger.info("2. %s", kpi_output)
     logger.info("3. %s", quarantine_file)
+    logger.info("4. %s", pbip_result["pbip_file"])
     return 0
 
 
